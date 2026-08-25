@@ -34,7 +34,10 @@ func StartServer(bindAddr, dbPath string) error {
 	ctx := context.Background()
 	ctx, logger := setupLogger(ctx)
 
-	ctx, router, err := setupRouter(ctx, logger, dbPath)
+	rateLimiter := newRateLimiter(loadRateLimitConfig(), logger)
+	defer rateLimiter.close()
+
+	ctx, router, err := setupRouter(ctx, logger, dbPath, rateLimiter)
 	if err != nil {
 		return fmt.Errorf("failed to setup router: %w", err)
 	}
@@ -51,12 +54,35 @@ func StartServer(bindAddr, dbPath string) error {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
+	// Bind the listener first so we can confirm the port is open before logging ready
+	listener, err := net.Listen("tcp", bindAddr)
+	if err != nil {
+		return fmt.Errorf("failed to bind %s: %w", bindAddr, err)
+	}
+
+	addr := listener.Addr().(*net.TCPAddr)
+	host := addr.IP.String()
+	if host == "::" || host == "0.0.0.0" {
+		host = "localhost"
+	}
+	port := addr.Port
+
 	// Start server in a goroutine so we can listen for signals concurrently
 	errChan := make(chan error, 1)
 	go func() {
-		logger.Info().Str("address", bindAddr).Msg("Starting HTTP server")
-		errChan <- server.ListenAndServe()
+		errChan <- server.Serve(listener)
 	}()
+
+	logger.Info().
+		Str("address", bindAddr).
+		Str("db", dbPath).
+		Msg("litesync server started")
+	logger.Info().
+		Str("sync_url", fmt.Sprintf("http://%s:%d/litesync", host, port)).
+		Msg("Brave sync URL")
+	logger.Info().
+		Str("brave_flag", fmt.Sprintf("--sync-url=http://%s:%d/litesync", host, port)).
+		Msg("Launch Brave with this flag to use this server")
 
 	// Wait for either server error or shutdown signal
 	select {
@@ -87,12 +113,12 @@ func StartServer(bindAddr, dbPath string) error {
 // setupLogger configures the application logger with environment-specific settings.
 func setupLogger(ctx context.Context) (context.Context, *zerolog.Logger) {
 	ctx = context.WithValue(ctx, appctx.EnvironmentCTXKey, os.Getenv("ENV"))
-	ctx = context.WithValue(ctx, appctx.LogLevelCTXKey, zerolog.WarnLevel)
+	ctx = context.WithValue(ctx, appctx.LogLevelCTXKey, zerolog.InfoLevel)
 	return logging.SetupLogger(ctx)
 }
 
 // setupRouter configures the HTTP router with middleware and routes.
-func setupRouter(ctx context.Context, logger *zerolog.Logger, dbPath string) (context.Context, chi.Router, error) {
+func setupRouter(ctx context.Context, logger *zerolog.Logger, dbPath string, rateLimiter *rateLimiter) (context.Context, chi.Router, error) {
 	router := chi.NewRouter()
 
 	// Middleware setup
@@ -124,9 +150,19 @@ func setupRouter(ctx context.Context, logger *zerolog.Logger, dbPath string) (co
 	ctx = context.WithValue(ctx, syncContext.ContextKeyDatastore, sqliteStore)
 	ctx = context.WithValue(ctx, syncContext.ContextKeyCache, &cacheInstance)
 
+	// Rate limiting middleware: per-IP and per-client_id token buckets, tunable
+	// via LITESYNC_IP_RATE / LITESYNC_CLIENT_RATE env vars (rate_limit.go). It
+	// MUST run after Auth so the authenticated client_id is in context.
 	r := chi.NewRouter()
 	r.Use(syncMiddleware.Auth)
+	if rateLimiter != nil {
+		r.Use(rateLimiter.middleware())
+	}
 	r.Use(syncMiddleware.DisabledChain)
+	// Passwords-only + per-entity size policy. Runs before the controller so
+	// rejected data never touches the database. It reads and re-serves the
+	// request body, so it must sit before the terminal controller handler.
+	r.Use(newEntityPolicy(loadEntityPolicyConfig()).middleware())
 	r.Method("POST", "/command/", controller.Command(cacheInstance, sqliteStore))
 	router.Mount("/litesync", r)
 
